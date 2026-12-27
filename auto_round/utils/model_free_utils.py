@@ -592,6 +592,11 @@ class _PatternMatcher:
         )
 
     def should_skip(self, tensor_name: str) -> bool:
+        layer_name = tensor_name.rsplit(".", 1)[0] if "." in tensor_name else tensor_name
+        # Explicit user layer_config entries take priority over predefined skip
+        # substrings (e.g. "embed" inside ngram_embedding), matching should_ignore.
+        if layer_name in self._layer_config or self._matches_layer_config(layer_name):
+            return False
         return bool(self._skip_re.search(tensor_name))
 
     def resolve_scheme(self, tensor_name: str) -> dict | None:
