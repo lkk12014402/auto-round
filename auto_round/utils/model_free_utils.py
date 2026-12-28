@@ -120,7 +120,7 @@ _WARNING_INDEX_PLACEHOLDER = "<idx>"
 # tensors (``experts.w13_weight`` / ``experts.w2_weight``) to be preserved
 # as-is (quantized in place) rather than unfused into per-expert 2-D
 # tensors. Splitting these would break loading for such architectures.
-_KEEP_FUSED_EXPERT_MODEL_TYPES: frozenset[str] = frozenset({"inkling_mm_model"})
+_KEEP_FUSED_EXPERT_MODEL_TYPES: frozenset[str] = frozenset({"inkling_mm_model", "inkling2"})
 
 # model_type -> name fragments of already-quantized source tensors the target loader reads by their
 # source key and layout, so they are never dequantized, renamed or requantized.
@@ -643,6 +643,96 @@ def _collect_mxfp_source_entries(raw_tensors: dict[str, torch.Tensor]) -> list[t
             if scale_key in raw_tensors and raw_tensors[scale_key].dtype == torch.uint8:
                 entries.append((layer_name, name, scale_key, 4))
     return entries
+
+
+def _dequant_inkling2_nvfp4_experts(
+    packed: torch.Tensor,
+    scale: torch.Tensor,
+    amax: torch.Tensor,
+    denominator: torch.Tensor,
+    *,
+    device: str = "cpu",
+) -> torch.Tensor:
+    """Dequantize one Inkling2 fused NVFP4 expert tensor to float32.
+
+    Source layout (thinkingmachines/Inkling-2-Small ``hf_quant_config.json``):
+      * ``packed``: uint8 ``[E, out, in // 2]`` (2 E2M1 values per byte, low nibble first)
+      * ``scale``: float8_e4m3fn ``[E, out, in // 16]`` block scales (group_size=16)
+      * ``amax``: float32 ``[E]`` per-expert weight amax
+      * ``denominator``: float32 ``[1]`` scale denominator (2688 = 448 * 6)
+    Dequantization (verified against vLLM ``moe_sm120._expert_gemm`` and sample ranges):
+      ``w = unpack_e2m1(packed) * block_scale * (amax[e] / denominator)``
+    """
+    from auto_round.experimental.qmodules.fp4_utils import unpack_fp4_from_uint8
+
+    num_experts, out_features, half_in = packed.shape
+    in_features = half_in * 2
+    n_groups = in_features // 16
+    dev = torch.device(device)
+    if dev.type == "cuda" and not torch.cuda.is_available():
+        dev = torch.device("cpu")
+    denom_val = denominator.to(device=dev, dtype=torch.float32).reshape(-1)[0]
+    amax_t = amax.to(device=dev, dtype=torch.float32).reshape(-1)
+    global_scales = (amax_t / denom_val).reshape(-1, 1, 1, 1)
+    out_cpu = torch.empty((num_experts, out_features, in_features), dtype=torch.float32, device="cpu")
+    for e in range(num_experts):
+        p = packed[e].to(device=dev)
+        s = scale[e].to(device=dev, dtype=torch.float32).reshape(out_features, n_groups, 1)
+        vals = unpack_fp4_from_uint8(p, out_features, in_features, dtype=torch.float32)
+        w = (vals.reshape(out_features, n_groups, 16) * s * global_scales[e]).reshape(out_features, in_features)
+        out_cpu[e].copy_(w.to("cpu"))
+        del p, s, vals, w
+    return out_cpu
+
+
+def _preprocess_inkling2_nvfp4_tensors(
+    raw_tensors: dict[str, torch.Tensor],
+    *,
+    model_type: str | None = None,
+    device: str = "cpu",
+) -> list[str]:
+    """Dequantize Inkling2 ``*.mlp.experts.{w13,w2}_weight`` NVFP4 tensors in place.
+
+    Renames each converted dequantized tensor to ``<base>.weight`` (3-D) so that
+    ``_quantize_single_tensor`` routes it through ``_quantize_moe_fused_expert_weight``
+    (which re-quantizes and emits ``<base>.weight_packed`` / ``<base>.weight_scale``
+    in compressed-tensors ``mxfp4-pack-quantized`` layout, keeping fused 3-D experts).
+    Pops the source ``_scale``, ``_amax`` and ``_outer_scale_denominator`` companions
+    so no stale NVFP4 metadata leaks into the exported checkpoint.
+    Returns the converted expert module base names (``...experts.w13_weight``).
+    """
+    converted: list[str] = []
+    for name in list(raw_tensors.keys()):
+        tensor = raw_tensors.get(name)
+        if tensor is None or tensor.dtype != torch.uint8 or tensor.dim() != 3:
+            continue
+        if not name.endswith("_weight") or ".experts." not in name:
+            continue
+        scale_key = f"{name}_scale"
+        amax_key = f"{name}_amax"
+        denom_key = f"{name}_outer_scale_denominator"
+        if scale_key not in raw_tensors or amax_key not in raw_tensors or denom_key not in raw_tensors:
+            continue
+        if raw_tensors[scale_key].dtype != torch.float8_e4m3fn:
+            continue
+        deq = _dequant_inkling2_nvfp4_experts(
+            tensor,
+            raw_tensors[scale_key],
+            raw_tensors[amax_key],
+            raw_tensors[denom_key],
+            device=device,
+        )
+        raw_tensors.pop(name)
+        raw_tensors.pop(scale_key)
+        raw_tensors.pop(amax_key)
+        raw_tensors.pop(denom_key)
+        raw_tensors[f"{name}.weight"] = deq
+        converted.append(name)
+        logger.info(
+            f"Dequantized Inkling2 NVFP4 fused expert tensor '{name}' "
+            f"shape={list(deq.shape)} for re-quantization (model_type={model_type})."
+        )
+    return converted
 
 
 def _collect_nvfp4_source_layers(raw_tensors: dict[str, torch.Tensor]) -> set[str]:
@@ -2684,6 +2774,12 @@ def _process_shard(
     # 1.5) normalize legacy NVFP4 names to llm-compressor naming.
     raw_tensors, _converted_nvfp4_layers = _normalize_nvfp4_source_tensors(raw_tensors, shard_name=shard_name)
 
+    # 1.5b) Inkling2 NVFP4 fused experts (w13_weight/w2_weight + _scale/_amax/_outer_scale_denominator).
+    _inkling2_nvfp4_layers = set(
+        _preprocess_inkling2_nvfp4_tensors(raw_tensors, model_type=model_type, device=device)
+    )
+    source_fp32_names.update(n for n in raw_tensors if n.endswith(".weight") and raw_tensors[n].dtype == torch.float32)
+
     # 1.6) Inkling (inkling_mm_model) NVFP4 sources store the packed weight under a
     # bare name (no ``.weight`` suffix) with ``.scale`` / ``.scale2`` siblings,
     # which are frequently placed in *different* shards. Hydrate them from the
@@ -2703,7 +2799,7 @@ def _process_shard(
     # NVFP4 source -> MXFP4: only NVFP4 source layers (plus layer_config matches) are quantized;
     # all other layers are treated as ignored. Must run before NVFP4 dequantization.
     if matcher.nvfp_source_only:
-        nvfp_layers = _collect_nvfp4_source_layers(raw_tensors)
+        nvfp_layers = _collect_nvfp4_source_layers(raw_tensors) | _inkling2_nvfp4_layers
         matcher.restrict_to_layers(nvfp_layers)
         shard_prefix = f"[{shard_name}] " if shard_name else ""
         logger.info(f"{shard_prefix}Detected {len(nvfp_layers)} NVFP4 source layer(s) to convert.")
